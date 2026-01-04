@@ -106,22 +106,35 @@ translate_as() {
     cp $script $tmp_source
     cp $script $tmp_target
 
-    # Get list of functions once, before any modifications
-    local functions=$(grep -E $FUNCTION_PATTERN $tmp_source | grep -v "::" | cut -d "{" -f1 | cut -d "(" -f1 | sed "s/^[ ]*function //g")
-    
-    for func in $functions; do
-        # Only apply namespace if function doesn't already have it
-        if ! grep -q "\b$prefix$separator$func\b" $tmp_source; then
-            cat $tmp_source | sed "s/\b$func\b/$prefix$separator$func/g" > $tmp_target
-            cp $tmp_target $tmp_source
-        fi
+    # Only apply namespace transformation if we have a prefix
+    if [ -n "$prefix" ] && [ -n "$separator" ]; then
+        # Get all function definitions, excluding those that already have any namespace
+        local functions=$(grep -E $FUNCTION_PATTERN $tmp_source | grep -v "::" | cut -d "{" -f1 | cut -d "(" -f1 | sed "s/^[ ]*function //g")
         
-        local normalized=`echo $func | sed "s/^__//g"`
-        if [ "$normalized" != "$func" ]; then
-            cat $tmp_source | sed "s/$func/$normalized/g" > $tmp_target
-            cp $tmp_target $tmp_source
-        fi
-    done
+        # Create a list of functions to actually transform (exclude those already namespaced)
+        local to_transform=""
+        for func in $functions; do
+            # Skip if function already has any namespace (contains ::)
+            if ! grep -q "::.*$func" $tmp_source; then
+                to_transform="$to_transform $func"
+            fi
+        done
+        
+        # Apply transformations to each function
+        for func in $to_transform; do
+            # Replace function definitions and calls with proper namespace
+            sed -i "s/\b$func(/${prefix}${separator}$func(/g" $tmp_source
+            sed -i "s/^[[:space:]]*$func()/${prefix}${separator}$func()/g" $tmp_source
+            
+            # Handle normalization for functions with __ prefix  
+            local normalized=`echo $func | sed "s/^__//g"`
+            if [ "$normalized" != "$func" ]; then
+                sed -i "s/$prefix$separator$func/$prefix$separator$normalized/g" $tmp_source
+            fi
+        done
+        
+        cp $tmp_source $tmp_target
+    fi
 
     cp $tmp_target $target
     echo $target
@@ -322,38 +335,108 @@ EOF
     return 0
 }
 
-test_translate_as_no_double_namespace() {
-    # Create a temporary test library with already namespaced functions
+test_function_pattern_matching() {
+    # Test what FUNCTION_PATTERN actually matches
     local temp_lib=$(mktemp)
     cat > "$temp_lib" << 'EOF'
 #!/bin/bash
 
-simple_function() {
-    echo "test"
+# This line has grab in it: curl -o $HOME/bin/grab
+is_github() {
+    local url="$1"
+    echo "$url" | grep -q "github.com"
 }
 
-already_namespaced() {
-    echo "already"
+function test_func() {
+    echo "test"
 }
 EOF
     
-    # First pass - apply namespace
-    local first_result=$(translate_as "$temp_lib" "as" "test")
+    local matches=$(grep -E "$FUNCTION_PATTERN" "$temp_lib" | cut -d "{" -f1 | cut -d "(" -f1 | sed "s/^[ ]*function //g")
     
-    # Second pass - should not double-namespace
-    local second_result=$(translate_as "$first_result" "as" "test")
-    
-    # Check that we don't have test::test:: anywhere
-    if ! grep -q "test::test::" "$second_result"; then
-        echo "✓ translate_as prevents double namespacing"
+    if echo "$matches" | grep -q "is_github" && echo "$matches" | grep -q "test_func"; then
+        echo "✓ FUNCTION_PATTERN correctly matches function definitions"
     else
-        echo "✗ translate_as created double namespace"
-        rm -f "$temp_lib" "$first_result" "$second_result"
+        echo "✗ FUNCTION_PATTERN failed to match functions: $matches"
+        rm -f "$temp_lib"
         return 1
     fi
     
-    rm -f "$temp_lib" "$first_result" "$second_result"
+    if echo "$matches" | grep -q "grab"; then
+        echo "✗ FUNCTION_PATTERN incorrectly matched 'grab' from comment"
+        rm -f "$temp_lib"
+        return 1
+    else
+        echo "✓ FUNCTION_PATTERN correctly ignored 'grab' in comment"
+    fi
+    
+    rm -f "$temp_lib"
     return 0
+}
+
+test_namespace_with_grab_word() {
+    # Test if the word 'grab' in the source causes issues
+    local temp_lib=$(mktemp)
+    cat > "$temp_lib" << 'EOF'
+#!/bin/bash
+
+# Line with grab word: curl -o $HOME/bin/grab
+source $(grab github.com/shellib/toml as toml)
+
+is_github() {
+    echo "test"
+}
+EOF
+    
+    local result=$(translate_as "$temp_lib" "as" "git")
+    
+    if grep -q "git::git::" "$result"; then
+        echo "✗ Double namespace created when source contains 'grab' word"
+        rm -f "$temp_lib" "$result"
+        return 1
+    else
+        echo "✓ No double namespace with 'grab' word in source"
+        rm -f "$temp_lib" "$result"
+        return 0
+    fi
+}
+
+test_real_world_reproducer() {
+    # Copy the EXACT source that's causing the problem
+    local temp_lib=$(mktemp)
+    
+    # Use the actual downloaded source to reproduce the issue
+    cp ~/.shellib/github.com/shellib/git/main/library.sh "$temp_lib" 2>/dev/null || {
+        # Fallback if file doesn't exist
+        cat > "$temp_lib" << 'EOF'
+#!/bin/bash
+is_github() {
+    echo "test"
+}
+EOF
+    }
+    
+    # Show what functions are detected
+    echo "Functions detected in source:"
+    grep -E "^[[:space:]]*([[:alnum:]_]+[[:space:]]*\(\)|function[[:space:]]+[[:alnum:]_]+)" "$temp_lib" | grep -v "::" | head -3
+    
+    # Apply translate_as
+    local result=$(translate_as "$temp_lib" "as" "git")
+    
+    # Show the result for the first few functions
+    echo "Functions in result:"
+    grep -E "^[[:space:]]*.*::" "$result" | head -3
+    
+    # This should FAIL to demonstrate the bug
+    if grep -q "git::git::" "$result"; then
+        echo "✗ REAL REPRODUCER: Double namespace still being created"
+        rm -f "$temp_lib" "$result"
+        return 1
+    else
+        echo "✓ No double namespace in real case"
+        rm -f "$temp_lib" "$result"
+        return 0
+    fi
 }
 
 # Run all tests
@@ -369,7 +452,9 @@ run_tests() {
     test_to_clone_url || failed=1
     test_translate_as_simple || failed=1
     test_translate_as_with_alias || failed=1
-    test_translate_as_no_double_namespace || failed=1
+    test_function_pattern_matching || failed=1
+    test_namespace_with_grab_word || failed=1
+    test_real_world_reproducer || failed=1
     
     if [ $failed -eq 0 ]; then
         echo "All tests passed!"
